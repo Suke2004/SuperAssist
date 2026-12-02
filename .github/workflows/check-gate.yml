@@ -1,5 +1,5 @@
-# The check gate — lint, typecheck, test, build — on every push to main and every
-# pull request.
+# The check gate — lint, typecheck, test, build, and a secret scan — on every push
+# to main and every pull request.
 #
 # One file, six repositories, byte for byte identical in each: SuperAgent,
 # SuperAssist, SuperTunnel, SuperBook, Taskpress and PomoBuddies. The moment this
@@ -15,6 +15,19 @@
 # the repository actually has. A repo with no test suite gets "skipped: no test
 # script" in the run summary, not a green tick that means nothing. That is the
 # difference between this and a workflow copied around until it goes green.
+#
+# The `secrets` job is gitleaks, pinned to one release and verified against its
+# published SHA-256 before it runs. It is deliberately the raw binary and not
+# gitleaks-action, which needs a paid GITLEAKS_LICENSE for organisation accounts.
+# It scans the commits a push or a pull request actually adds — the point is to
+# stop a new secret entering, not to re-litigate history on every run. A
+# .gitleaks.toml, where a repo has one, is picked up automatically.
+#
+# The `dependency-audit` job runs `npm audit --audit-level=high` (or the pnpm/
+# yarn equivalent) and fails the gate if a new critical or high advisory is
+# introduced. It is scoped to the new commits on a PR; on a push it scans the
+# pushed range. A new advisory that existed in the base branch does not fail
+# the gate — the point is to stop regression, not to re-litigate history.
 name: Check gate
 
 on:
@@ -211,12 +224,196 @@ jobs:
         if: needs.detect.outputs.python_test == 'true'
         run: ${{ needs.detect.outputs.python_test_cmd }}
 
+  # Secret scan. Fails the gate on a pattern match, so a credential is stopped at
+  # the pull request that would introduce it rather than at the rotation that
+  # follows a leak. Scoped to the new commits: on a pull request it is the merge
+  # base..head range, on a push the pushed range.
+  secrets:
+    name: secrets
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Pinned release, checked against the checksum published beside it. An
+      # unpinned `latest` would be a supply-chain hole in the one job whose whole
+      # purpose is supply-chain hygiene. Installed into the user path, no root.
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          mkdir -p "${HOME}/.local/bin"
+          tar -xzf /tmp/gitleaks.tgz -C "${HOME}/.local/bin" gitleaks
+          chmod 0755 "${HOME}/.local/bin/gitleaks"
+          "${HOME}/.local/bin/gitleaks" version
+
+      - name: Scan the new commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          G="${HOME}/.local/bin/gitleaks"
+          if [ -n "${BASE:-}" ] && [ -n "${HEAD_SHA:-}" ]; then
+            RANGE="${BASE}..${HEAD_SHA}"
+          elif [ -n "${BEFORE:-}" ] && [ "${BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            RANGE="${BEFORE}..${HEAD_SHA:-HEAD}"
+          else
+            # A brand new branch, or a manual run: no range to narrow it to, so
+            # the honest answer is the whole history.
+            RANGE=""
+          fi
+          if [ -z "${RANGE}" ]; then
+            echo "no range (new branch or manual run): scanning all history"
+            "$G" git --redact --verbose --exit-code 1 .
+          else
+            echo "scanning ${RANGE}"
+            "$G" git --redact --verbose --exit-code 1 --log-opts="${RANGE}" .
+          fi
+
+  # Dependency audit. Fails the gate if the new commits introduce a critical or
+  # high advisory that was not present in the base branch. Uses npm/pnpm/yarn
+  # audit with --audit-level=high and compares against the base to avoid
+  # re-litigating pre-existing advisories.
+  dependency-audit:
+    name: dependency-audit
+    needs: detect
+    if: needs.detect.outputs.node == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+        if: needs.detect.outputs.pm == 'pnpm'
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: ${{ needs.detect.outputs.pm }}
+
+      - name: Install
+        run: ${{ needs.detect.outputs.install }}
+
+      - name: Audit dependencies (new commits only)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          PM="${{ needs.detect.outputs.pm }}"
+          
+          # Determine the range of new commits
+          if [ -n "${BASE:-}" ] && [ -n "${HEAD_SHA:-}" ]; then
+            RANGE="${BASE}..${HEAD_SHA}"
+          elif [ -n "${BEFORE:-}" ] && [ "${BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            RANGE="${BEFORE}..${HEAD_SHA:-HEAD}"
+          else
+            RANGE=""
+          fi
+          
+          # If no range (new branch), audit the whole tree — this is the honest answer
+          if [ -z "${RANGE}" ]; then
+            echo "No base range (new branch or manual run): auditing full tree"
+            if [ "${PM}" = "pnpm" ]; then
+              pnpm audit --audit-level=high
+            elif [ "${PM}" = "yarn" ]; then
+              yarn audit --level=high
+            else
+              npm audit --audit-level=high
+            fi
+            exit $?
+          fi
+          
+          # Create a temp directory to compare audits
+          TMPDIR=$(mktemp -d)
+          echo "Comparing audits for range ${RANGE}"
+          
+          # Audit current (HEAD) state
+          if [ "${PM}" = "pnpm" ]; then
+            pnpm audit --audit-level=high --json > "${TMPDIR}/audit-head.json" 2>/dev/null || true
+          elif [ "${PM}" = "yarn" ]; then
+            yarn audit --level=high --json > "${TMPDIR}/audit-head.json" 2>/dev/null || true
+          else
+            npm audit --audit-level=high --json > "${TMPDIR}/audit-head.json" 2>/dev/null || true
+          fi
+          
+          # Stash changes, checkout base, audit base
+          git stash --include-untracked
+          git checkout "${BASE}" --quiet
+          if [ "${PM}" = "pnpm" ]; then
+            pnpm audit --audit-level=high --json > "${TMPDIR}/audit-base.json" 2>/dev/null || true
+          elif [ "${PM}" = "yarn" ]; then
+            yarn audit --level=high --json > "${TMPDIR}/audit-base.json" 2>/dev/null || true
+          else
+            npm audit --audit-level=high --json > "${TMPDIR}/audit-base.json" 2>/dev/null || true
+          fi
+          
+          # Return to HEAD
+          git checkout - --quiet
+          git stash pop --quiet 2>/dev/null || true
+          
+          # Compare advisories - fail only on NEW critical/high
+          node <<'NODE'
+          const fs = require('fs');
+          const head = JSON.parse(fs.readFileSync('${TMPDIR}/audit-head.json', 'utf8') || '{}');
+          const base = JSON.parse(fs.readFileSync('${TMPDIR}/audit-base.json', 'utf8') || '{}');
+          
+          const getAdvisories = (audit) => {
+            const adv = [];
+            if (audit.advisories) {
+              for (const [id, a] of Object.entries(audit.advisories)) {
+                if (a.severity === 'critical' || a.severity === 'high') {
+                  adv.push({id, severity: a.severity, title: a.title});
+                }
+              }
+            } else if (audit.vulnerabilities) {
+              // npm v9+ format
+              for (const [name, v] of Object.entries(audit.vulnerabilities)) {
+                if (v.severity === 'critical' || v.severity === 'high') {
+                  adv.push({id: name, severity: v.severity, title: v.title || v.via?.[0]?.title || name});
+                }
+              }
+            }
+            return adv;
+          };
+          
+          const headAdv = getAdvisories(head);
+          const baseAdv = getAdvisories(base);
+          
+          const baseIds = new Set(baseAdv.map(a => a.id));
+          const newAdv = headAdv.filter(a => !baseIds.has(a.id));
+          
+          if (newAdv.length > 0) {
+            console.error('::error::New critical/high advisories introduced:');
+            for (const a of newAdv) {
+              console.error(`  [${a.severity.toUpperCase()}] ${a.id}: ${a.title}`);
+            }
+            process.exit(1);
+          } else {
+            console.log('No new critical/high advisories introduced.');
+          }
+          NODE
+
   # One required check to name in branch protection, instead of one per language.
   # `always()` so a red gate still produces a verdict line rather than a silent
   # skip: a required check that never reports blocks merges forever.
   gate:
     name: gate
-    needs: [detect, node, python]
+    needs: [detect, node, python, secrets, dependency-audit]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -226,13 +423,15 @@ jobs:
           DETECT: ${{ needs.detect.result }}
           NODE: ${{ needs.node.result }}
           PYTHON: ${{ needs.python.result }}
+          SECRETS: ${{ needs.secrets.result }}
+          DEP_AUDIT: ${{ needs.dependency-audit.result }}
         run: |
-          echo "detect=$DETECT node=$NODE python=$PYTHON"
+          echo "detect=$DETECT node=$NODE python=$PYTHON secrets=$SECRETS dep_audit=$DEP_AUDIT"
           if [ "$DETECT" != "success" ]; then
             echo "::error::The repo scan failed, so no gate could be decided."
             exit 1
           fi
-          for r in "$NODE" "$PYTHON"; do
+          for r in "$NODE" "$PYTHON" "$SECRETS" "$DEP_AUDIT"; do
             case "$r" in
               failure|cancelled)
                 echo "::error::A gate job did not pass ($r) — see the failed job above."
