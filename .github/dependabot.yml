@@ -1,0 +1,39 @@
+# Dependabot, scoped deliberately narrow.
+#
+# This is a Python project (uv/pip). The main ecosystems to track are:
+# - GitHub Actions (grouped, monthly, majors ignored)
+# - Python dependencies (uv/pip) where a lockfile exists
+#
+# Schedule: monthly, first Monday, so a reviewer sees at most one batch per repo
+# per month. Major bumps are ignored — a major is a design decision, not a patch.
+# Grouping keeps the PR count low: one PR per ecosystem per cycle.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+      day: monday
+      time: 06:00
+      timezone: Asia/Kolkata
+    labels: [ci]
+    groups:
+      actions:
+        patterns: ['*']
+    ignore:
+      - dependency-type: direct
+        update-type: version-update:semver-major
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: monthly
+      day: monday
+      time: 06:00
+      timezone: Asia/Kolkata
+    labels: [ci]
+    groups:
+      python:
+        patterns: ['*']
+    ignore:
+      - dependency-type: direct
+        update-type: version-update:semver-major
